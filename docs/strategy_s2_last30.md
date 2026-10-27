@@ -39,7 +39,7 @@ Differences between the owner's spec and the paper (each one is a decision, not 
 | 1 | Instruments: SPY, QQQ, traded separately (each its own result) or as one portfolio | APPROVED D-Q20 (rule text in decisions.md) |
 | 2 | Start price: previous close (paper) or today's open; which print (16:00 auction close vs last 1-min bar close) | APPROVED D-Q16, D-Q18 (rule text in decisions.md) |
 | 3 | Signal price at 15:30: close of the 15:29 1-min bar (last trade before 15:30) | APPROVED D-Q18 (rule text in decisions.md) |
-| 4 | Signal: sign of r_ROD (paper base) and/or the strength filters (k × ATR, CVD agreement), with k fixed in advance | APPROVED D-Q17 (rule text in decisions.md) |
+| 4 | Signal: sign of r_ROD (paper base) and/or the strength filters (k × ATR, CVD agreement), with k fixed in advance | APPROVED D-Q17 (rule text in decisions.md); the CVD diagnostic is POSTPONED by D-Q37 (2026-10-24); S2 in-sample starts 2016-01-05 (D-Q36) |
 | 5 | Entry: 15:30 — open of the 15:30 bar + slippage | APPROVED D-Q18 (rule text in decisions.md) |
 | 6 | Exit: 16:00 closing auction (MOC) or close of the 15:59 bar | APPROVED D-Q18 (rule text in decisions.md) |
 | 7 | Early-close days (13:00): last 30 = 12:30–13:00? | APPROVED D-Q19 (rule text in decisions.md) |

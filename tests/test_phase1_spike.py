@@ -5,6 +5,8 @@ import io
 import json
 import random
 import tempfile
+import threading
+import time
 import unittest
 import urllib.parse
 from datetime import date, datetime, timedelta, timezone
@@ -101,10 +103,16 @@ class FakeAlpaca:
     """Transport: routes by URL path; `fail` maps kind -> HTTP status to return instead of data."""
     PAGE = 4
 
-    def __init__(self, fail=None, hook=None):
+    def __init__(self, fail=None, hook=None, latency=0.0, fail_nth=None):
         self.calls = []
         self.fail = fail or {}
         self.hook = hook
+        self.latency = latency
+        self.fail_nth = fail_nth or {}                 # {(kind, n): status}: only the n-th call of that kind fails
+        self.inflight = 0
+        self.max_inflight = 0
+        self.kind_count = {}
+        self._lock = threading.Lock()
 
     def kinds(self):
         return [self._kind(u) for u in self.calls]
@@ -118,10 +126,27 @@ class FakeAlpaca:
 
     def __call__(self, method, url, headers, timeout):
         assert method == "GET"
-        self.calls.append(url)
+        with self._lock:
+            self.calls.append(url)
+            self.inflight += 1
+            self.max_inflight = max(self.max_inflight, self.inflight)
+        try:
+            if self.latency:
+                time.sleep(self.latency)
+            return self._respond(url)
+        finally:
+            with self._lock:
+                self.inflight -= 1
+
+    def _respond(self, url):
         if self.hook:
             self.hook()
         kind = self._kind(url)
+        with self._lock:
+            self.kind_count[kind] = self.kind_count.get(kind, 0) + 1
+            nth = self.fail_nth.get((kind, self.kind_count[kind]))
+        if nth:
+            return nth, {}, json.dumps({"message": "fake failure"}).encode()
         if kind in self.fail:
             return self.fail[kind], {}, json.dumps({"message": "fake failure"}).encode()
         q = {k: v[0] for k, v in urllib.parse.parse_qs(urllib.parse.urlsplit(url).query).items()}
@@ -193,12 +218,13 @@ class Env:
                 rows.append((sym, d, 1, 1, 1, 100.0, 1.0, base if d != "2025-04-07" else base * 4, 1.0))
         self.daily = self.root / "daily.parquet"
         pd.DataFrame(rows, columns=["symbol", "date", "o", "h", "l", "c", "v", "n", "vw"]).to_parquet(self.daily, index=False)
+        self.full1m = self.root / "full1m"
         self.cfg = sp.Config(out_dir=self.out, top20_path=sel / "top20_2026-04-16.parquet", daily_path=self.daily,
-                             selection_dir=sel)
+                             selection_dir=sel, full1m_dir=self.full1m)
 
     def argv(self, cmd, *extra):
         return [cmd, "--out-dir", str(self.out), "--top20", str(self.cfg.top20_path), "--daily", str(self.daily),
-                "--selection-dir", str(self.cfg.selection_dir), *extra]
+                "--selection-dir", str(self.cfg.selection_dir), "--full1m-dir", str(self.full1m), *extra]
 
     def close(self):
         self.tmp.cleanup()
@@ -1023,6 +1049,332 @@ class TestAnalysisWithMissingItems(Base):
         self.assertIn("not fetched", " ".join(res["not_fetched"].values()))
 
 
+# ------------------------------------------------------------------------------ card P1.10 / D-Q35
+REAL_P110_EXCLUDE = sp.P110_EXCLUDE                                 # before any test patches it
+P110_SYNTH_EXCLUDE = (("2026-04-16", "AAA"), ("2026-04-16", "ZZZ"))      # keep the synthetic sample off the base ids
+C_IDS = {c: ["trades_SPY_%s_s%d" % (d, k) for k in range(1, 5)]
+         for c, d in (("c1", "2026-04-13"), ("c2", "2026-04-14"), ("c4", "2026-04-15"))}
+
+
+class P110Base(Base):
+    def setUp(self):
+        super().setUp()
+        patcher = mock.patch.object(sp, "P110_EXCLUDE", P110_SYNTH_EXCLUDE)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def run35(self, transport=None, **kw):
+        tr = transport or FakeAlpaca(latency=0.01)
+        client = make_client(tr)
+        runner = sp.Runner(self.env.cfg, client, out=lambda *_: None, extension="D-Q35", **kw)
+        return tr, client, runner.run()
+
+
+class TestP110Items(P110Base):
+    def test_sample_is_deterministic_and_excludes_the_two_pairs(self):
+        sel = Path(self.env.cfg.selection_dir)
+        extra = pd.DataFrame({"date": pd.Timestamp("2026-04-16"), "rank": [1, 20], "symbol": ["NEXA", "ORCU"]})
+        extra.to_parquet(sel / "top20_2026-04-16.parquet", index=False)         # rank 1 / 20 of the real day
+        pairs = sorted(set((d, sym) for d in ("2026-04-16", "2026-04-17")
+                           for sym in pd.read_parquet(sel / ("top20_%s.parquet" % d), columns=["symbol"])["symbol"]))
+        pairs = sorted((d, sym) for d, sym in pairs if (d, sym) not in (("2026-04-16", "NEXA"), ("2026-04-16", "ORCU")))
+        with mock.patch.object(sp, "P110_EXCLUDE", (("2026-04-16", "NEXA"), ("2026-04-16", "ORCU"))):
+            a = sp.p110_sip_pairs(sel)
+            b = sp.p110_sip_pairs(sel)
+        self.assertEqual(a, b)
+        sample, npairs, nfiles = a
+        self.assertEqual((npairs, nfiles), (len(pairs), 2))
+        self.assertEqual(sample, random.Random(20261024).sample(pairs, 10))          # the documented recipe
+        self.assertEqual(len(set(sample)), 10)
+        for ex in (("2026-04-16", "NEXA"), ("2026-04-16", "ORCU")):
+            self.assertNotIn(ex, sample)
+            self.assertNotIn(ex, pairs)
+        self.assertEqual(sp.P110_SEED, 20261024)
+        self.assertEqual(REAL_P110_EXCLUDE, (("2026-04-16", "NEXA"), ("2026-04-16", "ORCU")))
+
+    @unittest.skipUnless((sp.ROOT / "data" / "orbsip" / "selection").is_dir(), "real selection data not present")
+    def test_pinned_sample_matches_the_real_selection_files(self):
+        with mock.patch.object(sp, "P110_EXCLUDE", (("2026-04-16", "NEXA"), ("2026-04-16", "ORCU"))):
+            sample, npairs, nfiles = sp.p110_sip_pairs(sp.ROOT / "data" / "orbsip" / "selection")
+        self.assertEqual(sample, [tuple(x) for x in sp.P110_SIP_PINNED])
+        self.assertEqual(len(sp.P110_SIP_PINNED), 10)
+        self.assertEqual((npairs, nfiles), (13938, 697))
+
+    def test_extension_table_items_windows_and_order(self):
+        e = sp.EXTENSIONS["D-Q35"]
+        self.assertEqual((e["requests"], e["seconds"]), (300, 1500))
+        ids = sp.ext_items("D-Q35", self.env.cfg)
+        self.assertEqual(ids[:12], C_IDS["c1"] + C_IDS["c2"] + C_IDS["c4"])
+        sample, _, _ = sp.p110_sip_pairs(self.env.cfg.selection_dir)
+        self.assertEqual(ids[12:], ["trades_%s_%s" % (sym, d) for d, sym in sample])
+        self.assertEqual(len(ids), 22)
+        by = {i.id: i for i in sp.build_all_items(self.env.cfg)}
+        want = [("09:30:00", "10:59:59.999999"), ("11:00:00", "12:29:59.999999"), ("12:30:00", "13:59:59.999999"),
+                ("14:00:00", "16:00:59.999999")]
+        for k, (a, b) in enumerate(want, 1):
+            p = by["trades_SPY_2026-04-14_s%d" % k].params
+            self.assertEqual((p["start"], p["end"], p["limit"], p["sort"]),
+                             ("2026-04-14T%s-04:00" % a, "2026-04-14T%s-04:00" % b, 10000, "asc"))
+        self.assertEqual([(by[i].group, by[i].concurrency) for i in (C_IDS["c1"][0], C_IDS["c2"][0], C_IDS["c4"][0])],
+                         [("c1", 1), ("c2", 2), ("c4", 4)])
+        for iid in ids[12:]:
+            p = by[iid].params
+            self.assertTrue(p["start"].endswith("T09:30:00-04:00") or p["start"].endswith("T09:30:00-05:00"))
+            self.assertRegex(p["end"], r"T11:30:00-0[45]:00$")
+            self.assertEqual(by[iid].group, "")
+        for it in by.values():
+            if it.id in ids:
+                ac.AlpacaClient._prepare_params(it.url, it.params)         # allowlist: trades only, no extra params
+                self.assertEqual(it.url, ac.TRADES_URL)
+        # the default sample does not contain them
+        self.assertEqual(len(sp.select_items(sp.build_all_items(self.env.cfg))), len(sp.build_items(self.env.cfg)))
+
+    def test_plan_with_extension_prints_the_sample_and_builds_no_client(self):
+        boom = mock.Mock(side_effect=AssertionError("client constructed"))
+        buf = []
+        with mock.patch.object(sp, "AlpacaClient", boom):
+            self.assertEqual(sp.main(self.env.argv("plan", "--extension", "D-Q35"), out=buf.append), 0)
+            self.assertEqual(sp.main(self.env.argv("run", "--extension", "D-Q35", "--dry-run"), out=buf.append), 0)
+        boom.assert_not_called()
+        text = "\n".join(buf)
+        sample, _, _ = sp.p110_sip_pairs(self.env.cfg.selection_dir)
+        for k, (d, sym) in enumerate(sample, 1):
+            self.assertIn("%2d. %s  %s" % (k, d, sym), text)
+        self.assertIn("random.Random(20261024).sample(pairs, 10)", text)
+        self.assertIn("pinned list in the code (P110_SIP_PINNED)", text)
+        self.assertIn("[config c4, 4 concurrent connection(s)]", text)
+        self.assertIn("extension caps 300 requests / 1500 s", text)
+        self.assertFalse(self.env.out.exists())
+
+    def test_only_inside_the_extension(self):
+        ids = sp.ext_items("D-Q35", self.env.cfg)
+        tr, client, state = self.run35(only=[C_IDS["c2"][3], C_IDS["c2"][0], ids[12]])
+        self.assertEqual(state["status"], "completed")
+        self.assertEqual(sorted(state["items_fetched"]), sorted([C_IDS["c2"][3], C_IDS["c2"][0], ids[12]]))
+        self.assertEqual(state["items_fetched"][-1], ids[12])                 # the SiP item after the 2-slice config
+        with self.assertRaises(ValueError):
+            sp.Runner(self.env.cfg, make_client(FakeAlpaca()), extension="D-Q35", only=["trades_QQQ_2026-04-16"])
+
+
+class TestP110Run(P110Base):
+    def test_full_extension_run_configs_in_order_with_real_overlap(self):
+        tr, client, state = self.run35(FakeAlpaca(latency=0.05))
+        self.assertEqual((state["status"], state["extension"]), ("completed", "D-Q35"))
+        f = state["items_fetched"]
+        self.assertEqual(len(f), 22)
+        self.assertEqual(set(f[0:4]), set(C_IDS["c1"]))                        # c1, then c2, then c4, then SiP
+        self.assertEqual(set(f[4:8]), set(C_IDS["c2"]))
+        self.assertEqual(set(f[8:12]), set(C_IDS["c4"]))
+        self.assertEqual(f[12:], [i for i in sp.ext_items("D-Q35", self.env.cfg)[12:]])
+        self.assertLessEqual(tr.max_inflight, 4)
+        self.assertGreater(tr.max_inflight, 1)
+        self.assertEqual(state["max_concurrent_attempts"], tr.max_inflight)
+        self.assertEqual(state["requests_this_run"], len(tr.calls))
+        res = sp.analyze(self.env.cfg)["p1_10"]
+        c = res["configs"]
+        self.assertEqual([c[k]["concurrency_configured"] for k in ("c1", "c2", "c4")], [1, 2, 4])
+        self.assertEqual(c["c1"]["max_concurrent_observed"], 1)
+        self.assertEqual(c["c2"]["max_concurrent_observed"], 2)                # exactly the configured overlap
+        self.assertTrue(2 <= c["c4"]["max_concurrent_observed"] <= 4)
+        for k in ("c1", "c2", "c4"):
+            self.assertTrue(c[k]["items_complete"])
+            self.assertEqual(c[k]["pages_ok"], c[k]["pages"])
+            self.assertEqual(c[k]["errors"], 0)
+            self.assertGreater(c[k]["wall_seconds"], 0)
+        # more connections finish the same amount of work faster (the fake adds 30 ms per request)
+        self.assertGreater(c["c4"]["pages_per_min"], c["c1"]["pages_per_min"])
+        # per item: exact per-thread accounting, raw trades kept (D-Q37)
+        for m in sp.load_metas(self.env.out).values():
+            self.assertEqual(m["requests"], m["pages"])
+            self.assertTrue((self.env.out / m["cached_file"]).is_file())
+            self.assertTrue(m["cached_file"].endswith(".parquet"))
+        total = sum(m["requests"] for m in sp.load_metas(self.env.out).values())
+        self.assertEqual(total, len(tr.calls))
+
+    def test_guard_counts_exactly_under_many_threads(self):
+        inner = lambda method, url, headers, timeout: (200, {}, b"x" * 10)
+        guard = sp.TransportGuard(inner)
+        done = []
+
+        def work():
+            n = 0
+            for _ in range(50):
+                guard("GET", "u", {}, 1)
+                n += 1
+            done.append((n, guard.thread_counts()))
+        threads = [threading.Thread(target=work) for _ in range(16)]
+        [t.start() for t in threads]
+        [t.join() for t in threads]
+        self.assertEqual(guard.attempts, 800)
+        self.assertEqual(len(guard.records), 800)
+        self.assertEqual(sum(n for n, _ in done), 800)
+        self.assertTrue(all(tc == (50, 500) for _, tc in done))
+        self.assertEqual(guard.inflight, 0)
+        # with a cap: exactly `cap` attempts get through, every other call is refused with the same halt
+        guard = sp.TransportGuard(inner)
+        guard.max_attempts = 500
+        ok, halted = [], []
+
+        def work2():
+            for _ in range(50):
+                try:
+                    guard("GET", "u", {}, 1)
+                    ok.append(1)
+                except sp.SpikeHalt as e:
+                    halted.append(e.kind)
+        threads = [threading.Thread(target=work2) for _ in range(16)]
+        [t.start() for t in threads]
+        [t.join() for t in threads]
+        self.assertEqual((len(ok), guard.attempts, len(guard.records)), (500, 500, 500))
+        self.assertEqual(len(halted), 300)
+        self.assertEqual(set(halted), {"budget_requests"})
+
+    def test_a_429_in_one_thread_stops_every_thread(self):
+        clean_tr, _, clean = self.run35(only=C_IDS["c4"])
+        clean_calls = len(clean_tr.calls)
+        env2 = Env()
+        self.addCleanup(env2.close)
+        self.env = env2
+        tr = FakeAlpaca(latency=0.02, fail_nth={("trades", 3): 429})
+        tr2, client, state = self.run35(tr, only=C_IDS["c4"])
+        self.assertEqual((state["status"], state["stop_kind"]), ("stopped", "unexplained_429"))
+        self.assertEqual(state["http_statuses"].get("429"), 1)
+        self.assertEqual(client.spike_guard.halt.kind, "unexplained_429")
+        self.assertEqual(state["requests_this_run"], len(tr.calls))
+        self.assertLess(len(tr.calls), clean_calls)                          # the other threads stopped asking
+        self.assertEqual(client.fc.sleeps, [])                               # no retry / back-off wait either
+        metas = sp.load_metas(env2.out)
+        for iid, m in metas.items():                                         # whatever was saved is complete
+            self.assertEqual(m["requests"], m["pages"])
+        self.assertLess(len(metas), 4)
+        attempted = sum(m["requests"] for m in metas.values()) + sum(a["requests"] for a in state["aborted_items"])
+        self.assertEqual(attempted, len(tr.calls))                           # exact accounting across threads
+
+    def test_cap_reached_mid_configuration_stops_cleanly_with_exact_accounting(self):
+        spec = dict(sp.EXTENSIONS["D-Q35"], requests=7)
+        with mock.patch.dict(sp.EXTENSIONS, {"D-Q35": spec}):
+            tr, client, state = self.run35(FakeAlpaca(latency=0.02), only=C_IDS["c4"])
+        self.assertEqual((state["status"], state["stop_kind"]), ("stopped", "budget_requests"))
+        self.assertEqual(len(tr.calls), 7)                                   # never one over the cap
+        self.assertEqual(state["requests_this_run"], 7)
+        self.assertEqual(client.spike_guard.attempts, 7)
+        metas = sp.load_metas(self.env.out)
+        attempted = sum(m["requests"] for m in metas.values()) + sum(a["requests"] for a in state["aborted_items"])
+        self.assertEqual(attempted, 7)
+        self.assertLess(len(metas), 4)
+        for m in metas.values():
+            self.assertEqual(m["requests"], m["pages"])                       # saved items are complete
+        st = json.loads((self.env.out / "run_state.json").read_text(encoding="utf-8"))
+        self.assertEqual(st["cumulative"]["by_extension"]["D-Q35"]["requests"], 7)
+
+    def test_worker_baseexception_stops_the_run_and_the_other_threads(self):
+        calls = []
+
+        def hook():
+            calls.append(1)
+            if len(calls) == 3:
+                raise SystemExit
+        tr = FakeAlpaca(latency=0.02, hook=hook)
+        _, client, state = self.run35(tr, only=C_IDS["c4"])
+        self.assertEqual((state["status"], state["stop_kind"]), ("stopped", "interrupted"))
+        self.assertEqual(client.spike_guard.halt.kind, "interrupted")
+        self.assertEqual(state["requests_this_run"], len(tr.calls))
+
+    def test_config_metrics_on_synthetic_timings(self):
+        atts = [{"t0": 0.0, "t1": 2.0, "status": 200, "bytes": 1000}, {"t0": 1.0, "t1": 3.0, "status": 200, "bytes": 3000},
+                {"t0": 3.0, "t1": 4.0, "status": 200, "bytes": 2000}, {"t0": 4.0, "t1": 5.0, "status": 500, "bytes": 0}]
+        m = sp.config_metrics([{"attempts": atts}])
+        self.assertEqual((m["attempts"], m["pages_ok"], m["errors"]), (4, 3, 1))
+        self.assertAlmostEqual(m["wall_seconds"], 5.0)
+        self.assertAlmostEqual(m["pages_per_min"], 36.0)
+        self.assertEqual(m["bytes"], 6000)
+        self.assertAlmostEqual(m["mb_per_s"], 6000 / 1e6 / 5.0)
+        self.assertEqual(m["page_latency_s"], {"median": 2.0, "p90": 2.0, "max": 2.0})
+        self.assertEqual(m["max_concurrent_observed"], 2)
+        two = sp.config_metrics([{"attempts": atts}, {"attempts": [{"t0": 0.0, "t1": 1.0, "status": 200, "bytes": 10}]}])
+        self.assertAlmostEqual(two["wall_seconds"], 6.0)                      # invocations add up
+        self.assertEqual(sp.max_concurrent([{"t0": 0, "t1": 1}, {"t0": 1, "t1": 2}]), 1)    # touching is not overlapping
+
+    def test_sip_items_are_checked_against_the_cached_full1m_bars(self):
+        self.run35()
+        sample, _, _ = sp.p110_sip_pairs(self.env.cfg.selection_dir)
+        d, sym = sample[0]
+        day = date.fromisoformat(d)
+        trades = gen_trades(sym, sp.et_ns(day, "09:30:00"), sp.et_ns(day, "11:30:00"))
+        bars = gen_bars(trades)
+        self.env.full1m.mkdir()
+        df = pd.DataFrame({"symbol": sym, "t": pd.to_datetime([b["t"] for b in bars], utc=True),
+                           "o": 1.0, "h": 1.0, "l": 1.0, "c": 1.0, "v": [float(b["v"]) for b in bars],
+                           "n": [float(b["n"]) for b in bars], "vw": 1.0})
+        df.to_parquet(self.env.full1m / ("%s.parquet" % d), index=False)
+        res = sp.analyze(self.env.cfg)["p1_10"]
+        row = [r for r in res["sip_symbol_days"] if (r["date"], r["symbol"]) == (d, sym)][0]
+        chk = row["check_vs_full1m"]
+        self.assertEqual(chk["ii_faq_volume_rule"]["volume_ratio_vs_bars"], 1.0)           # bars follow the FAQ rule
+        self.assertEqual(chk["ii_faq_volume_rule"]["count_ratio_vs_bars"], 1.0)
+        self.assertLess(chk["iii_faq_volume_rule_without_u"]["volume_ratio_vs_bars"], 1.0)  # minus the `u` trades
+        self.assertGreater(chk["i_all_trades"]["volume_ratio_vs_bars"], 1.0)
+        self.assertEqual(chk["ii_faq_volume_rule"]["minutes_volume_exact"], chk["ii_faq_volume_rule"]["minutes_compared"])
+        others = [r for r in res["sip_symbol_days"] if (r["date"], r["symbol"]) != (d, sym)]
+        self.assertTrue(all(isinstance(r["check_vs_full1m"], str) and r["check_vs_full1m"].startswith("NOT COMPUTED")
+                            for r in others))
+
+    def test_s1_estimate_math(self):
+        run_all(self.env, only=["trades_AAA_2026-04-16", "trades_ZZZ_2026-04-16"])       # the 2 base stock items
+        self.run35()
+        for mp in self.env.out.glob("*.meta.json"):
+            m = json.loads(mp.read_text(encoding="utf-8"))
+            if m["kind"] == "trades":
+                m["seconds"] = m["pages"] * 2.0
+                mp.write_text(json.dumps(m), encoding="utf-8")
+
+        def cfg_file(name, n_ok, wall):
+            att = [{"tag": "x", "thread": 1, "t0": wall * i / n_ok, "t1": wall * i / n_ok + 0.1, "status": 200,
+                    "bytes": 100} for i in range(n_ok)]
+            att[-1]["t1"] = wall
+            doc = {"config": name, "concurrency": 1, "items": [], "invocations": [{"invocation": 1, "attempts": att}]}
+            (self.env.out / ("p110_cfg_%s.json" % name)).write_text(json.dumps(doc), encoding="utf-8")
+        for name, n_ok in (("c1", 10), ("c2", 20), ("c4", 36)):
+            cfg_file(name, n_ok, 60.0)
+        est = sp.analyze(self.env.cfg)["p1_10"]["s1_download_estimate"]
+        m = sp.load_metas(self.env.out)
+        pages = [m[i]["pages"] for i in m if m[i]["kind"] == "trades" and (m[i]["role"] == "p110_sip" or
+                                                                        m[i]["role"] in ("sip_rank1", "sip_rank20"))]
+        self.assertEqual(len(pages), 12)
+        self.assertEqual(est["symbol_days_measured"], 12)
+        pp = est["pages_per_symbol_day"]
+        self.assertAlmostEqual(pp["mean"], np.mean(pages))
+        self.assertAlmostEqual(pp["median"], np.median(pages))
+        self.assertAlmostEqual(pp["p90"], np.percentile(pages, 90))
+        self.assertEqual(est["selection_symbol_days"], 40)
+        self.assertAlmostEqual(est["requests_on_mean"], 40 * np.mean(pages))
+        self.assertAlmostEqual(est["sequential_seconds_per_page"], 2.0)
+        self.assertAlmostEqual(est["hours_sequential_on_mean"], 40 * np.mean(pages) * 2.0 / 3600)
+        self.assertAlmostEqual(est["best_parallel_pages_per_min"], 36.0, places=3)     # best of c1/c2/c4 = 36 ok/60 s
+        self.assertAlmostEqual(est["parallel_seconds_per_page"], 60.0 / 36.0, places=3)
+        self.assertAlmostEqual(est["hours_parallel_on_mean"], 40 * np.mean(pages) * (60.0 / 36.0) / 3600, places=3)
+        self.assertAlmostEqual(est["hours_floor_180_per_min_on_mean"], 40 * np.mean(pages) / 180 / 60)
+        # a parallel rate above the 180/min limit is capped at the floor
+        cfg_file("c4", 600, 60.0)
+        est = sp.analyze(self.env.cfg)["p1_10"]["s1_download_estimate"]
+        self.assertAlmostEqual(est["parallel_seconds_per_page"], 60.0 / 180)
+        self.assertIn("formulas", est)
+
+    def test_existing_blocks_are_unchanged_by_the_p110_items_and_absent_without_them(self):
+        run_all(self.env)
+        before = sp.analyze(self.env.cfg)
+        self.assertNotIn("p1_10", before)
+        self.assertNotIn("D-Q35", before["run"]["extensions"])
+        self.run35()
+        after = sp.analyze(self.env.cfg)
+        self.assertIn("p1_10", after)
+        for k in ("q4", "q5", "q6", "q7", "q8", "q9", "q10", "conditions", "trade_composition", "not_fetched",
+                  "assumptions"):
+            self.assertEqual(json.dumps(before[k], sort_keys=True), json.dumps(after[k], sort_keys=True), k)
+        self.assertIn("D-Q35", after["run"]["extensions"])
+        self.assertGreater(len(after["sample_items"]), len(before["sample_items"]))
+
+
 # ------------------------------------------------------------------------------ analysis end to end
 class TestAnalysis(Base):
     def setUp(self):
@@ -1200,8 +1552,8 @@ class TestAnalysis(Base):
     def test_pointers_for_q1_q3_and_assumptions(self):
         for q in ("q1", "q2", "q3"):
             self.assertIn(q, self.res)
-        self.assertEqual(len(self.res["assumptions"]), 15)
-        self.assertTrue(self.res["assumptions"][-1].startswith("A15"))
+        self.assertEqual(len(self.res["assumptions"]), 20)
+        self.assertTrue(self.res["assumptions"][-1].startswith("A20"))
         a6 = [a for a in self.res["assumptions"] if a.startswith("A6 ")][0]
         self.assertIn("locked quote (bid == ask)", a6)
         self.assertIn("fall back to the tick rule", a6)

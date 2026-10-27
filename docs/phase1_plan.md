@@ -71,6 +71,45 @@ P1.1, P1.3 and P1.4 have no dependencies and can run in parallel. Only P1.5 and 
 - Create `C:\path\to\Projects\orderflow-lab\.env` with the two lines `ALPACA_API_KEY=...` and
   `ALPACA_SECRET_KEY=...` (the same names orb-sip's client reads). Needed only before P1.5.
 
+## Card P1.10 — gap budget D-Q35 (AWAITING THE OWNER'S APPROVAL of this card; written 2026-10-24, before any fetch)
+
+Budget D-Q35: 300 requests / 1,500 s (25 min), a separate extension like D-Q34 (constant table in the code, not the
+CLI). Base and D-Q34 budgets stay as they are.
+
+**Part 1 — parallel-connections test (trades endpoint).** One symbol-day's pages cannot be fetched in parallel (each
+page needs the previous page's token), so each test day is split into 4 time slices fetched independently:
+09:30:00–10:59:59, 11:00:00–12:29:59, 12:30:00–13:59:59, 14:00:00–16:00:59 ET (slices only make concurrency possible;
+they are not meant to be equal in size).
+
+| Config | Day (SPY, chosen now) | Daily-bar n | Concurrent connections |
+|---|---|---|---|
+| c1 | 2026-04-13 | 666,357 | 1 (the 4 slices one after another) |
+| c2 | 2026-04-14 | 708,768 | 2 |
+| c4 | 2026-04-15 | 708,701 | 4 |
+
+Run order: c1, c2, c4, back to back. Expected ≈ 64–68 pages per day (≈ 200 in total). Measured per config: wall
+seconds, pages, pages/min, MB/s, per-page latency median / p90 / max, errors. The shared 180/min limiter and every
+STOP rule stay in force (any 429 stops at once). Different days are used so a server-side cache cannot favour a
+config. Known confound, reported, not controlled: time of day and network conditions drift between configs.
+
+**Part 2 — 10 more Stocks-in-Play symbol-days.** Trades 09:30:00–11:30:00 ET for 10 symbol-days drawn with
+`random.Random(20261024).sample(pairs, 10)`, where `pairs` = sorted list of (date, symbol) over every
+`data/orbsip/selection/top20_*.parquet`, excluding (2026-04-16, NEXA) and (2026-04-16, ORCU). Run sequentially
+after Part 1. Each is checked against the cached orb-sip 1-min bars (`data/orbsip/raw/full1m`, same day) with the
+FAQ volume rule minus `u` (as Q5), at no extra request cost. Expected ≈ 2–5 pages each (≈ 30 in total).
+
+**Outputs.** Raw trades kept on disk (D-Q37) under `data/spike/`; results added to `results.json` (new block
+`p1_10`); revised S1 download estimate (13,940 symbol-days, 09:30–11:30) from 12 measured symbol-days instead of 2,
+at the measured sequential rate and at the best measured parallel rate. Short addendum to the Phase 1 report.
+
+**Work.** Code change in `spike/phase1_spike.py` (+ tests): new items, a thread pool for one config at a time,
+thread-safe request accounting in the transport guard, D-Q35 in the EXTENSIONS table (foreman-worker), blind
+verification before the run (foreman-verifier), the run (Foreman launch only), blind verification of the run, and
+the report addendum.
+
+**STOP rules for the run:** any 401/403/429 → stop; 300 requests or 1,500 s under D-Q35 → stop; no other endpoint
+than trades; no item outside this card.
+
 ## Out of scope for Phase 1
 
 Building `orderflow_engine.py` (Phase 2); full downloads of SPY/QQQ 1-min bars from 2016 or of any ticks (Phases

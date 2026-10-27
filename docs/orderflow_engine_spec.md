@@ -30,6 +30,14 @@ All items below were approved on 2026-10-19 (D-Q3 … D-Q6); decisions.md holds 
   PROPOSED: tick rule for all research; quote rule only on a calibration sample, to report the share of trades
   where the two rules agree.
 
+**Superseding decisions (2026-10-24, after the Phase 1 spike; binding wording in decisions.md):**
+- D-Q32: where a quote rule is used, it is textbook Lee-Ready (midpoint comparison; at the midpoint, locked,
+  crossed, zero or missing quote → tick rule). This replaces the "price >= ask / <= bid, inside → tick" reading above.
+- D-Q33: odd lots (`I`) are classified and count in Bar_Delta; all other volume-only codes get delta 0 and do not
+  move the tick reference price; no-update codes and `u` rows are excluded.
+- D-Q38: the tick rule stays primary; Lee-Ready only as a robustness check on a fixed 50-symbol-day S1 sample.
+- The feasibility remark above is outdated: the spike found quotes cheap per page (report 2026-10-21, Q6).
+
 ## 2. Bars (1-min and 5-min, regular session 09:30–16:00 ET)
 
 - Buy_Volume, Sell_Volume, Unclassified_Volume, Bar_Delta = Buy_Volume − Sell_Volume.

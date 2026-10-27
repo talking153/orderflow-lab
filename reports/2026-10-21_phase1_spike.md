@@ -455,3 +455,69 @@ No `trades_SPY_2025-04-07` files exist (not fetched). The four trades parquet fi
 - `run` (network, needs `.env`) is NOT part of reproducing: the budgets are spent (Section 2.1) and the budget is tied to the output folder (verifier note 3).
 - Tests: `.venv\Scripts\python.exe -B -m unittest discover -s tests -v` (173 OK per `L#68`; not re-run here).
 - Copy manifest: `data\orbsip\MANIFEST.json` (script `tools\copy_orbsip_data.py`).
+
+---
+
+## Addendum (2026-10-25): card P1.10, gap budget D-Q35
+
+Written by the Foreman from `R p1_10` and the blind verification of the run (`L#88` onward). Data feasibility only;
+no strategy was tested.
+
+### Run
+
+- `spike\phase1_spike.py run --extension D-Q35`, 2026-10-25 04:32 ET (Sunday, market closed). 226 requests, 335.8 s,
+  all HTTP 200, no 429, completed. D-Q35 caps 300 requests / 1,500 s. Base (194 / 901.4 s) and D-Q34 (4 / 8.3 s)
+  budgets unchanged. 22 items, all trades; raw trades kept on disk (D-Q37).
+- The run summary line "424 cumulative (cap 300)" mixes all budgets with the D-Q35 cap; the D-Q35 spend is 226
+  (display issue only, verifier note).
+
+### Part 1 — parallel connections (SPY trades, 4 time slices per day)
+
+| Config | Day | Pages | Wall s | Pages/min | MB/s | Latency median / p90 / max s | Max in flight |
+|---|---|---|---|---|---|---|---|
+| c1 | 2026-04-13 | 63 | 138.1 | 27.4 | 0.48 | 1.88 / 2.85 / 3.59 | 1 |
+| c2 | 2026-04-14 | 70 | 94.2 | 44.6 | 0.75 | 1.90 / 2.89 / 3.86 | 2 |
+| c4 | 2026-04-15 | 70 | 55.1 | 76.2 | 1.30 | 1.99 / 3.01 / 4.36 | 4 |
+
+- Throughput grows almost linearly with connections (c4 = 2.78× c1) while per-page latency barely changes, so the
+  bottleneck is per-request latency, not bandwidth or the rate limit.
+- c4's wall time equals its longest slice (55.1 s); summed item seconds / wall = 2.98, so 76 pages/min is not the
+  rate of 4 fully busy connections. Equal-sized work units would do better (not tested).
+- **Confound (not controlled):** this run was on a Sunday before dawn; the base run (2026-10-20 14:48 ET) was during
+  market hours. Median SPY page latency was 1.9 s here vs ≈ 4.9 s/page then. A weekday market-hours download may be
+  ≈ 2.2× slower than the numbers in this addendum.
+
+### Part 2 — 10 more Stocks-in-Play symbol-days (09:30–11:30)
+
+- Sample `random.Random(20261024)`, recomputed independently by the Foreman and the verifier: BOX 2025-12-03,
+  NEOG 2024-07-30, SPRY 2026-05-15, SMTC 2024-03-28, TMDX 2025-01-02, RXO 2026-02-13, EWBC 2024-01-24,
+  STNE 2024-08-15, ZWS 2025-09-19, CORO 2026-07-08.
+- Pages per symbol-day over all 12 measured (2 base + 10 new): 2, 2, 2, 4, 2, 1, 4, 3, 2, 1, 2, 2 → median 2,
+  mean 2.25, p90 3.9.
+- Check against the cached orb-sip 1-min bars (FAQ volume rule minus `u`): 8 of 10 days exact on every minute.
+  ZWS (73/119 minutes exact) and CORO (91/114), plus 1 TMDX minute: in all 1,162 minutes that both sides have,
+  volume, count and OHLC match exactly; the differences are only 70 minutes that have NO bar, and every one of them
+  contains only trades that do not update price (`I`, `4,I`, `F,I`, `4,B`, `4,W`). Rule found: a minute gets a bar
+  only if at least one trade in it updates price. Whether Alpaca or the orb-sip download leaves those bars out:
+  not determined. Consequence for Phase 2: in thin stocks, volume rebuilt from trades is higher than bar volume
+  (ZWS: +6,724 shares = 2.1 % of the window). No `u` rows on these 10 days.
+
+### Revised S1 download estimate (13,940 symbol-days, trades 09:30–11:30)
+
+| Basis | Requests | Hours sequential | Hours at c4 |
+|---|---|---|---|
+| Mean 2.25 pages, this run's rate (2.32 s/page) | 31,365 | 20.2 | 6.9 |
+| Mean 2.25 pages, base-run rate (5.06 s/page), c4 speed-up 2.78 | 31,365 | 44.1 | 15.8 |
+| p90 3.9 pages, base-run rate | 54,366 | 76.4 | 27.5 |
+
+Formula: hours = requests × seconds per page / 3,600; c4 hours = sequential hours / 2.78. The 2.32 s/page mixes
+10 Sunday timings with 2 weekday timings (NEXA, ORCU). Compared with Section 3 (39.2 h sequential on 2 stocks at
+the weekday rate), the estimate now rests on 12 stocks; parallel connections cut it by ≈ 2.8×.
+
+### Status
+
+- P1.10 code: blind-verified before the run (`L#85`), PASS_WITH_NOTES. Run: blind-verified (`L#88` onward),
+  PASS_WITH_NOTES, every number recomputed independently and matching `R p1_10`.
+- Phase 1 questions: Q10 (download estimates) moves from PARTIAL closer to ANSWERED for S1 trades; the weekday /
+  time-of-day effect on latency remains NOT TESTED. No new decision is needed to start Phase 2; the download
+  schedule (weekday vs weekend, connections) is a Phase 4 planning question.

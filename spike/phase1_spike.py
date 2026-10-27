@@ -66,14 +66,36 @@ ASSUMPTION list (also repeated in results.json["assumptions"]):
   A15 Budget extension D-Q34 (EXTENSIONS table, not settable from the CLI): `run --extension D-Q34` uses the
       extension's own caps (300 requests / 1,200 s) minus what earlier invocations under the same extension
       spent; the spent base caps do not count and are not touched. The extension is valid only for its items.
+  A16 Card P1.10 / D-Q35 concurrency: the items of one configuration (c1, c2, c4) run in a ThreadPoolExecutor of
+      that many workers, one configuration at a time, then the 10 Stocks-in-Play items one after another. The
+      transport guard is thread-safe (one lock: attempt counter, cap/deadline check, halt flag, attempt records).
+      Guaranteed: attempts never exceed the cumulative cap; the first 429, auth error, cap or deadline halts the
+      guard so NO thread issues another request; a partial item is never saved as done; per-item request and byte
+      counts come from per-thread counters; the run_state history entry counts every attempt of every thread. On
+      Ctrl-C the main thread halts the guard, waits for the in-flight attempts to finish (they are counted) and
+      records the aborted items; best effort: attempts in flight at that moment finish, none new start.
+  A17 P1.10 slices end at HH:59:59.999999 (A1 convention) and the last slice at 16:00:59.999999. Per-configuration
+      wall seconds = first attempt start to last attempt end (monotonic clock, all slices); the latency of a page
+      = the transport call of that attempt (the client's own rate-limit wait is outside it).
+  A18 P1.10 Stocks-in-Play sample: pairs = sorted (date, symbol) over every selection/top20_*.parquet (date taken
+      from the file name, symbol from the `symbol` column), minus (2026-04-16, NEXA) and (2026-04-16, ORCU);
+      random.Random(20261024).sample(pairs, 10), run in sample order; the pinned result is P110_SIP_PINNED.
+  A19 P1.10 S1 estimate: pages per symbol-day from all 12 measured stock symbol-days (2 base + 10 new); sequential
+      seconds per page = sum(seconds)/sum(pages) over those 12 items; parallel seconds per page = 60 / best measured
+      pages-per-minute of c1/c2/c4 (SPY full pages), never below the 180/min floor; applying the SPY page rate to
+      the smaller stock pages is an assumption.
+  A20 Existing analysis blocks ignore the P1.10 items (role p110_*): they are reported only in results["p1_10"].
 """
 import argparse
 import json
 import math
+import random
 import re
 import sys
+import threading
 import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import date, datetime, time as dtime, timedelta, timezone
 from functools import lru_cache
@@ -127,8 +149,36 @@ EXTENSIONS = {
               "items": ["quotes_SPY_2026-04-16", "quotes_NEXA_2026-04-16"],
               "text": "one extra budget of 300 requests / 20 minutes (1,200 s), valid ONLY for the items "
                       "quotes_SPY_2026-04-16 and quotes_NEXA_2026-04-16; the heavy SPY day (trades_SPY_2025-04-07) is "
-                      "skipped (its cost is extrapolated from measured seconds per page)"}}
+                      "skipped (its cost is extrapolated from measured seconds per page)"},
+    "D-Q35": {"requests": 300, "seconds": 1500, "items": lambda cfg: p110_item_ids(cfg),
+              "text": "gap budget (card P1.10): about 300 requests / 25 minutes for (1) a parallel-connections "
+                      "throughput test of the trades endpoint at 1, 2 and 4 concurrent connections (SPY 2026-04-13 / "
+                      "04-14 / 04-15, 4 time slices each) and (2) trades 09:30-11:30 for 10 more Stocks-in-Play "
+                      "symbol-days chosen with a fixed seed"}}
 SKIPPED_BY_DECISION = {"trades_SPY_2025-04-07": "D-Q34"}
+
+# Card P1.10 (D-Q35): parallel-connections test + 10 more Stocks-in-Play symbol-days (docs/phase1_plan.md)
+P110_SEED = 20261024
+P110_EXCLUDE = (("2026-04-16", "NEXA"), ("2026-04-16", "ORCU"))
+P110_SIP_N = 10
+P110_SLICES = (("09:30:00", "10:59:59.999999"), ("11:00:00", "12:29:59.999999"),
+               ("12:30:00", "13:59:59.999999"), ("14:00:00", "16:00:59.999999"))
+P110_CONFIGS = (("c1", date(2026, 4, 13), 1, 666357), ("c2", date(2026, 4, 14), 2, 708768),
+                ("c4", date(2026, 4, 15), 4, 708701))
+# Result of p110_sip_pairs() on data/orbsip/selection (13,938 candidate pairs, 697 files), computed 2026-10-24 (A18);
+# `plan --extension D-Q35` prints the live sample and says MATCH / MISMATCH against this list.
+P110_SIP_PINNED = [
+    ("2025-12-03", "BOX"),
+    ("2024-07-30", "NEOG"),
+    ("2026-05-15", "SPRY"),
+    ("2024-03-28", "SMTC"),
+    ("2025-01-02", "TMDX"),
+    ("2026-02-13", "RXO"),
+    ("2024-01-24", "EWBC"),
+    ("2024-08-15", "STNE"),
+    ("2025-09-19", "ZWS"),
+    ("2026-07-08", "CORO"),
+]
 EARLY_CLOSE_BAR_FRACTION = 210.0 / 391.0      # A9
 OVERRUN_BOUND_S = 120              # A11
 CLIENT_TIMEOUT_S = 60              # A11
@@ -238,6 +288,7 @@ def parse_ts_ns(values):
 @dataclass
 class Config:
     out_dir: Path = ROOT / "data" / "spike"
+    full1m_dir: Path = ROOT / "data" / "orbsip" / "raw" / "full1m"
     top20_path: Path = ROOT / "data" / "orbsip" / "selection" / "top20_2026-04-16.parquet"
     daily_path: Path = ROOT / "data" / "orbsip" / "daily" / "daily_raw_spy_qqq.parquet"
     selection_dir: Path = ROOT / "data" / "orbsip" / "selection"
@@ -260,6 +311,9 @@ class Item:
     start_ns: int = 0
     end_ns: int = 0
     max_pages: int = 0            # 0 = no per-item cap
+    group: str = ""               # P1.10 configuration (c1/c2/c4): items of one group run in a thread pool
+    concurrency: int = 1
+    ext_only: str = ""            # item belongs only to this budget extension (not part of the default sample)
 
     def describe(self):
         return {"id": self.id, "kind": self.kind, "url": self.url, "params": self.params,
@@ -360,14 +414,74 @@ def build_items(cfg):
     return items
 
 
-def select_items(items, only=None, extension=None):
-    """Items in the order given by `only` (default: build order, or the extension's items for an extension).
-    Raises ValueError on an unknown id, or on an id outside the extension's items."""
+@lru_cache(maxsize=8)
+def _sip_pairs_cached(dir_str, nfiles, last_mtime):
+    pairs = []
+    for f in sorted(Path(dir_str).glob("top20_*.parquet")):
+        d = f.stem[len("top20_"):]
+        pairs += [(d, str(x)) for x in pd.read_parquet(f, columns=["symbol"])["symbol"]]
+    return sorted(pairs)
+
+
+def p110_sip_pairs(selection_dir, n=P110_SIP_N, seed=P110_SEED):
+    """The (date, symbol) pairs of the 10 extra Stocks-in-Play items, deterministically (A18). Returns
+    (sample, number of candidate pairs, number of files)."""
+    files = sorted(Path(selection_dir).glob("top20_*.parquet"))
+    pairs = _sip_pairs_cached(str(selection_dir), len(files), files[-1].stat().st_mtime_ns if files else 0)
+    pairs = [x for x in pairs if x not in P110_EXCLUDE]
+    return random.Random(seed).sample(pairs, n), len(pairs), len(files)
+
+
+def build_p110_items(cfg):
+    """Card P1.10 items in run order: c1, c2, c4 slices (SPY), then the Stocks-in-Play items."""
+    daily = read_daily(cfg)
+    items = []
+    for name, d, workers, n_fallback in P110_CONFIGS:
+        n, src = daily_n(daily, "SPY", d)
+        n = n or n_fallback
+        for k, (a, b) in enumerate(P110_SLICES, 1):
+            it = _win_item("trades_SPY_%s_s%d" % (d.isoformat(), k), "trades", TRADES_URL, {"symbols": "SPY"}, d, a, b,
+                           max(1, math.ceil(n / cfg.limit / len(P110_SLICES))),
+                           "%s=%d / limit / 4 slices (upper bound)" % (src, n), "p110_" + name, "SPY", limit=cfg.limit)
+            it.group, it.concurrency, it.ext_only = name, workers, "D-Q35"
+            items.append(it)
+    sample, _, _ = p110_sip_pairs(cfg.selection_dir)
+    for d, sym in sample:
+        it = _win_item("trades_%s_%s" % (sym, d), "trades", TRADES_URL, {"symbols": sym}, date.fromisoformat(d),
+                       STOCK_START, STOCK_END, EST_STOCK_PAGES, "A7 guess", "p110_sip", sym, limit=cfg.limit)
+        it.ext_only = "D-Q35"
+        items.append(it)
+    return items
+
+
+def p110_item_ids(cfg):
+    return [i.id for i in build_p110_items(cfg)]
+
+
+def build_all_items(cfg):
+    return build_items(cfg) + build_p110_items(cfg)
+
+
+def ext_items(name, cfg=None):
+    """Item ids of an extension (a list, or a function of the config for P1.10, whose sample comes from the data)."""
+    it = EXTENSIONS[name]["items"]
+    return list(it(cfg) if callable(it) else it)
+
+
+def shown_extensions(history):
+    """Extensions reported in run_state / results: D-Q34 always (as before), others once they have been used."""
+    used = {h.get("extension") for h in history if h.get("extension")}
+    return sorted((used | {"D-Q34"}) & set(EXTENSIONS))
+
+
+def select_items(items, only=None, extension=None, cfg=None):
+    """Items in the order given by `only` (default: the base sample in build order, or the extension's items for an
+    extension). Raises ValueError on an unknown id, or on an id outside the extension's items."""
     by_id = {i.id: i for i in items}
     if extension is not None:
         if extension not in EXTENSIONS:
             raise ValueError("unknown extension %r" % extension)
-        allowed = EXTENSIONS[extension]["items"]
+        allowed = ext_items(extension, cfg)
         if only is None:
             only = list(allowed)
         outside = [i for i in only if i not in allowed]
@@ -375,7 +489,7 @@ def select_items(items, only=None, extension=None):
             raise ValueError("not items of extension %s: %s (allowed: %s)" % (extension, ", ".join(outside),
                                                                              ", ".join(allowed)))
     if only is None:
-        return list(items)
+        return [i for i in items if not i.ext_only]
     unknown = [i for i in only if i not in by_id]
     if unknown:
         raise ValueError("unknown item id(s): %s" % ", ".join(unknown))
@@ -397,7 +511,7 @@ def applicable_caps(extension):
 
 
 def plan_text(cfg, only=None, extension=None):
-    items = select_items(build_items(cfg), only, extension)
+    items = select_items(build_all_items(cfg), only, extension, cfg)
     lines = ["Phase 1 spike plan (no request is made). feed=sip and asof=- are forced by the client.",
              "All windows America/New_York, converted to RFC-3339 with the DST offset of that date.", ""]
     if extension is not None:
@@ -409,16 +523,30 @@ def plan_text(cfg, only=None, extension=None):
     total = 0
     for k, it in enumerate(items, 1):
         p = {a: b for a, b in it.params.items() if a != "limit"}
-        lines.append("%2d. %-34s %s" % (k, it.id, it.url.replace("https://data.alpaca.markets", "")))
+        lines.append("%2d. %-34s %s%s" % (k, it.id, it.url.replace("https://data.alpaca.markets", ""),
+                                          "   [config %s, %d concurrent connection(s)]" % (it.group, it.concurrency)
+                                          if it.group else ""))
         lines.append("      params: %s%s" % (json.dumps(p, sort_keys=True),
                                               ", limit=%s" % it.params["limit"] if "limit" in it.params else ""))
         lines.append("      expected pages: %d (%s)%s" % (
             it.est_pages, it.est_note, "; capped at %d pages" % it.max_pages if it.max_pages else ""))
         total += it.est_pages
+    if any(it.role == "p110_sip" for it in items):
+        sample, npairs, nfiles = p110_sip_pairs(cfg.selection_dir)
+        lines += ["", "Stocks-in-Play sample (random.Random(%d).sample(pairs, %d); pairs = %d sorted (date, symbol) over %d "
+                      "top20_*.parquet files, excluding %s):" % (P110_SEED, P110_SIP_N, npairs, nfiles,
+                                                                 ", ".join("(%s, %s)" % x for x in P110_EXCLUDE))]
+        lines += ["  %2d. %s  %s" % (k, d, sym) for k, (d, sym) in enumerate(sample, 1)]
+        if P110_SIP_PINNED is None:
+            lines.append("  pinned list in the code: none")
+        else:
+            lines.append("  pinned list in the code (P110_SIP_PINNED): %s" % (
+                "MATCH" if [tuple(x) for x in P110_SIP_PINNED] == sample else "MISMATCH (selection data changed?)"))
     lines.append("")
-    lines.append("TOTAL request estimate: %d  (plan budget about %d, hard cap %d requests / %d minutes; "
-                 "at %d/min that is about %.1f minutes)" % (total, PLAN_BUDGET, MAX_REQUESTS, MAX_SECONDS // 60,
-                                                          RATE_PER_MIN, total / RATE_PER_MIN))
+    cap_r, cap_s = applicable_caps(extension)
+    lines.append("TOTAL request estimate: %d  (plan budget about %d, %scap %d requests / %d minutes; "
+                 "at %d/min that is about %.1f minutes)" % (total, PLAN_BUDGET, "extension " if extension else "hard ",
+                                                          cap_r, cap_s // 60, RATE_PER_MIN, total / RATE_PER_MIN))
     if total > PLAN_BUDGET and only is None:
         lines.append("WARNING: estimate is above the plan budget of about %d" % PLAN_BUDGET)
     return "\n".join(lines), total
@@ -536,8 +664,15 @@ class SpikeHalt(BaseException):
 
 
 class TransportGuard:
-    """Wraps the transport handed to AlpacaClient (A11). Counts every HTTP attempt, refuses attempts beyond the
-    request budget or after the deadline, and halts on the first HTTP 429."""
+    """Wraps the transport handed to AlpacaClient (A11, A16). Thread-safe: one lock protects the attempt counter,
+    the halt flag and the attempt records. Counts every HTTP attempt, refuses attempts beyond the request budget
+    or after the deadline, and halts on the first HTTP 429. Once any thread has set the halt (429, cap, deadline,
+    or Runner.request_halt after another stop) EVERY later attempt of every thread is refused with the same
+    SpikeHalt, so no thread issues a further request.
+
+    Guaranteed under concurrency: attempts never exceed max_attempts (the check and the increment are one atomic
+    step); `attempts` equals the number of attempts that reached the inner transport; each such attempt has exactly
+    one record (t0, t1, status, bytes, tag, thread) even when the inner transport raised (status None)."""
 
     def __init__(self, inner, clock=time.monotonic):
         self.inner = inner
@@ -546,18 +681,65 @@ class TransportGuard:
         self.n429 = 0
         self.max_attempts = None
         self.deadline = None
+        self.halt = None
+        self.inflight = 0
+        self.max_inflight = 0
+        self.records = []
+        self._lock = threading.Lock()
+        self._tl = threading.local()
+
+    def set_tag(self, tag):
+        self._tl.tag = tag
+
+    def thread_counts(self):
+        """(attempts, bytes received) so far by the calling thread."""
+        return getattr(self._tl, "attempts", 0), getattr(self._tl, "bytes", 0)
+
+    def request_halt(self, kind, reason):
+        with self._lock:
+            if self.halt is None:
+                self.halt = SpikeHalt(kind, reason)
 
     def __call__(self, method, url, headers, timeout):
-        if self.max_attempts is not None and self.attempts >= self.max_attempts:
-            raise SpikeHalt("budget_requests", "request cap reached: no HTTP attempt allowed beyond the cumulative cap")
-        if self.deadline is not None and self.clock() > self.deadline:
-            raise SpikeHalt("budget_time", "wall-time cap reached: no HTTP attempt allowed after the cumulative deadline")
-        self.attempts += 1
-        res = self.inner(method, url, headers, timeout)
+        with self._lock:
+            if self.halt is None:
+                if self.max_attempts is not None and self.attempts >= self.max_attempts:
+                    self.halt = SpikeHalt("budget_requests", "request cap reached: no HTTP attempt allowed beyond the "
+                                                             "cumulative cap")
+                elif self.deadline is not None and self.clock() > self.deadline:
+                    self.halt = SpikeHalt("budget_time", "wall-time cap reached: no HTTP attempt allowed after the "
+                                                         "cumulative deadline")
+            if self.halt is not None:
+                raise SpikeHalt(self.halt.kind, self.halt.reason)
+            self.attempts += 1
+            self.inflight += 1
+            self.max_inflight = max(self.max_inflight, self.inflight)
+        self._tl.attempts = getattr(self._tl, "attempts", 0) + 1
+        tag = getattr(self._tl, "tag", None)
+        thread = threading.get_ident()
+        t0 = self.clock()
+        try:
+            res = self.inner(method, url, headers, timeout)
+        except BaseException as e:
+            t1 = self.clock()
+            with self._lock:
+                self.inflight -= 1
+                self.records.append({"tag": tag, "thread": thread, "t0": t0, "t1": t1, "status": None, "bytes": 0,
+                                     "error": type(e).__name__})
+            raise
+        t1 = self.clock()
+        nbytes = len(res[2] or b"")
+        self._tl.bytes = getattr(self._tl, "bytes", 0) + nbytes
+        with self._lock:
+            self.inflight -= 1
+            self.records.append({"tag": tag, "thread": thread, "t0": t0, "t1": t1, "status": res[0], "bytes": nbytes})
+            if res[0] == 429:
+                self.n429 += 1                               # the client never sees this response: count it here
+                if self.halt is None:
+                    self.halt = SpikeHalt("unexplained_429", "HTTP 429 received; our limiter holds %d requests/min so "
+                                          "the 429 is unexplained; stopped at once without any retry wait" % RATE_PER_MIN)
         if res[0] == 429:
-            self.n429 += 1                                   # the client never sees this response: count it here
-            raise SpikeHalt("unexplained_429", "HTTP 429 received; our limiter holds %d requests/min so the 429 is "
-                                               "unexplained; stopped at once without any retry wait" % RATE_PER_MIN)
+            raise SpikeHalt(self.halt.kind, self.halt.reason)
         return res
 
 
@@ -582,6 +764,13 @@ def load_run_state(out_dir):
     return {"history": [], "cumulative": {"requests": 0, "seconds": 0.0, "invocations": 0}}
 
 
+def entry_aborted(h):
+    """All aborted items of a history entry (older entries have the single `aborted_item`)."""
+    if h.get("aborted_items"):
+        return list(h["aborted_items"])
+    return [h["aborted_item"]] if h.get("aborted_item") else []
+
+
 class StopRun(Exception):
     def __init__(self, kind, reason):
         self.kind = kind
@@ -594,12 +783,16 @@ class BudgetExceeded(StopRun):
 
 
 class Runner:
+    """Runs the selected items. Items without a `group` run one after another in the calling thread. Consecutive
+    items with the same `group` (a P1.10 configuration) run together in a thread pool of `concurrency` workers,
+    one configuration at a time (A16)."""
+
     def __init__(self, cfg, client, clock=time.monotonic, max_requests=None, max_seconds=None,
                  out=print, wallclock=None, only=None, extension=None):
         self.cfg, self.client, self.clock = cfg, client, clock
         self.extension = extension
         self.only = only
-        select_items(build_items(cfg), only, extension)               # validates ids / subset before any request
+        select_items(build_all_items(cfg), only, extension, cfg)      # validates ids / subset before any request
         cap_r, cap_s = applicable_caps(extension)
         self.max_requests = cap_r if max_requests is None else min(max_requests, cap_r)
         self.max_seconds = cap_s if max_seconds is None else min(max_seconds, cap_s)
@@ -612,19 +805,26 @@ class Runner:
         self.prior_requests, self.prior_seconds = extension_spent(self.history, extension)
         self.aborted_before = Counter()
         for h in self.history:
-            ab = h.get("aborted_item")
-            if ab:
+            for ab in entry_aborted(h):
                 self.aborted_before[ab["id"]] += int(ab["requests"])
         self.t0 = None
         self.start_wall = None
         self.fetched, self.skipped, self.not_available = [], [], []
         self.stop = None
-        self.aborted = None
+        self.aborted_list = []
+        self._first_stop = None
+        self._lock = threading.RLock()
 
     # -- budget (cumulative over all invocations, A12) ---------------------------------------------
     def requests(self):
-        """HTTP attempts made by this invocation (guard count; client count if no guard)."""
+        """HTTP attempts made by this invocation, all threads (guard count; client count if no guard)."""
         return self.guard.attempts if self.guard is not None else self.client.stats()["requests"]
+
+    def _tcounts(self):
+        """(attempts, bytes) of the calling thread: per-item accounting stays exact under concurrency."""
+        if self.guard is not None:
+            return self.guard.thread_counts()
+        return self.client.thread_requests(), self.client.stats()["bytes_received"]
 
     def _check_budget(self):
         if self.prior_requests + self.requests() >= self.max_requests:
@@ -637,9 +837,8 @@ class Runner:
                                  "earlier invocations)" % (spent, self.max_seconds, self.prior_seconds))
 
     # -- one item -----------------------------------------------------------------------------------
-    def _fetch(self, item):
+    def _fetch(self, item, r0, b0):
         c = self.client
-        r0, b0 = self.requests(), c.stats()["bytes_received"]
         t0 = self.clock()
         chunks, truncated, npages = [], False, 0
         self._check_budget()
@@ -655,12 +854,16 @@ class Runner:
                         truncated = True
                         break
                     self._check_budget()
-        return chunks, npages, truncated, self.requests() - r0, c.stats()["bytes_received"] - b0, self.clock() - t0
+        r1, b1 = self._tcounts()
+        return chunks, npages, truncated, r1 - r0, b1 - b0, self.clock() - t0
 
     def _base_meta(self, item):
-        return {"id": item.id, "kind": item.kind, "role": item.role, "symbol": item.symbol, "date": item.date,
-                "start_et": item.start_et, "end_et": item.end_et, "start_ns": item.start_ns, "end_ns": item.end_ns,
-                "url": item.url, "params": item.params, "est_pages": item.est_pages}
+        m = {"id": item.id, "kind": item.kind, "role": item.role, "symbol": item.symbol, "date": item.date,
+             "start_et": item.start_et, "end_et": item.end_et, "start_ns": item.start_ns, "end_ns": item.end_ns,
+             "url": item.url, "params": item.params, "est_pages": item.est_pages}
+        if item.group:
+            m.update({"group": item.group, "concurrency": item.concurrency})
+        return m
 
     def _store(self, item, chunks, npages, truncated, nreq, nbytes, secs):
         out = Path(self.cfg.out_dir)
@@ -702,6 +905,9 @@ class Runner:
         statuses = dict(st["statuses"])
         if self.guard is not None and self.guard.n429:
             statuses["429"] = statuses.get("429", 0) + self.guard.n429
+        with self._lock:
+            ab = list(self.aborted_list)
+            fetched, skipped, na = list(self.fetched), list(self.skipped), list(self.not_available)
         return {"invocation": len(self.history) + 1, "extension": self.extension, "start_utc": self.start_wall,
                 "end_utc": self.wallclock().isoformat(), "status": status,
                 "stop_kind": self.stop.kind if self.stop else None,
@@ -710,35 +916,168 @@ class Runner:
                 "seconds_over_cap": round(max(0.0, self.prior_seconds + secs - self.max_seconds), 3),
                 "bytes_received": st["bytes_received"], "http_statuses": statuses,
                 "caps": {"max_requests": self.max_requests, "max_seconds": self.max_seconds},
-                "items_fetched": list(self.fetched), "items_skipped_cached": list(self.skipped),
-                "items_quotes_not_available": list(self.not_available), "aborted_item": self.aborted}
+                "items_fetched": fetched, "items_skipped_cached": skipped,
+                "items_quotes_not_available": na, "aborted_item": ab[0] if ab else None, "aborted_items": ab,
+                "max_concurrent_attempts": self.guard.max_inflight if self.guard is not None else None}
 
     def _save_state(self, status):
-        e = self._entry(status)
-        hist = self.history + [e]
-        by_ext = {}
-        for ext in sorted({h.get("extension") for h in hist if h.get("extension")}):
-            r, sec = extension_spent(hist, ext)
-            by_ext[ext] = {"requests": r, "seconds": round(sec, 3)}
-        br, bs = extension_spent(hist, None)
-        cum = {"requests": sum(int(h.get("requests") or 0) for h in hist),
-               "seconds": round(sum(float(h.get("seconds") or 0) for h in hist), 3), "invocations": len(hist),
-               "caps": {"max_requests": MAX_REQUESTS, "max_seconds": MAX_SECONDS},
-               "base": {"requests": br, "seconds": round(bs, 3)}, "by_extension": by_ext,
-               "extension_caps": {k: {"requests": v["requests"], "seconds": v["seconds"], "items": v["items"]}
-                                  for k, v in EXTENSIONS.items()}}
-        atomic_write_text(Path(self.cfg.out_dir) / "run_state.json",
-                          json.dumps({"history": hist, "cumulative": cum}, indent=1))
-        return e, cum
+        with self._lock:
+            e = self._entry(status)
+            hist = self.history + [e]
+            by_ext = {}
+            for ext in sorted({h.get("extension") for h in hist if h.get("extension")}):
+                r, sec = extension_spent(hist, ext)
+                by_ext[ext] = {"requests": r, "seconds": round(sec, 3)}
+            br, bs = extension_spent(hist, None)
+            cum = {"requests": sum(int(h.get("requests") or 0) for h in hist),
+                   "seconds": round(sum(float(h.get("seconds") or 0) for h in hist), 3), "invocations": len(hist),
+                   "caps": {"max_requests": MAX_REQUESTS, "max_seconds": MAX_SECONDS},
+                   "base": {"requests": br, "seconds": round(bs, 3)}, "by_extension": by_ext,
+                   "extension_caps": {k: {"requests": EXTENSIONS[k]["requests"], "seconds": EXTENSIONS[k]["seconds"],
+                                          "items": ext_items(k, self.cfg)} for k in shown_extensions(hist)}}
+            atomic_write_text(Path(self.cfg.out_dir) / "run_state.json",
+                              json.dumps({"history": hist, "cumulative": cum}, indent=1))
+            return e, cum
 
     def _note_abort(self, item, r0):
-        n = self.requests() - r0
+        n = self._tcounts()[0] - r0
         if n > 0:
-            self.aborted = {"id": item.id, "requests": n}
+            with self._lock:
+                self.aborted_list.append({"id": item.id, "requests": n})
+
+    def _signal_stop(self, stop):
+        """Record the FIRST stop of the invocation and make every other thread stop requesting."""
+        with self._lock:
+            if self._first_stop is None:
+                self._first_stop = stop
+        if self.guard is not None:
+            self.guard.request_halt(stop.kind, stop.reason)
+
+    # -- one item, in the calling thread ------------------------------------------------------------
+    def _process(self, item):
+        """Fetch and store one item. Returns None (stored, or quotes NOT AVAILABLE) or the StopRun that ended it.
+        A partial item is never saved. A BaseException in the main thread (Ctrl-C) is accounted and re-raised;
+        in a worker thread it is returned as a stop."""
+        if self.guard is not None:
+            self.guard.set_tag(item.id)
+        r0, b0 = self._tcounts()
+        ts = self.clock()
+        stop = None
+        try:
+            chunks, npages, truncated, nreq, nbytes, secs = self._fetch(item, r0, b0)
+            meta = self._store(item, chunks, npages, truncated, nreq, nbytes, secs)
+            with self._lock:
+                self.fetched.append(item.id)
+                self.out("fetch  %-34s pages=%d requests=%d rows=%d %.1fs%s" % (
+                    item.id, meta["pages"], meta["requests"], meta["rows"], meta["seconds"],
+                    " TRUNCATED" if truncated else ""))
+                self._save_state("running")
+            return None
+        except SpikeHalt as e:
+            stop = StopRun(e.kind, "%s (during %s)" % (e.reason, item.id))
+        except BudgetExceeded as e:
+            stop = e
+        except AuthError as e:
+            if item.kind == "quotes" and e.status == 403:
+                r1, b1 = self._tcounts()
+                self._store_na(item, e, r1 - r0, b1 - b0, self.clock() - ts)
+                with self._lock:
+                    self.not_available.append(item.id)
+                    self.out("NOT AVAILABLE  %s: HTTP 403 on the quotes endpoint (answer 6); continuing" % item.id)
+                    self._save_state("running")
+                return None
+            stop = StopRun("auth", "HTTP %s on %s (%s): %s" % (e.status, item.id, item.url, e.message))
+        except RetriesExhausted as e:
+            stop = StopRun("retries_exhausted", "RetriesExhausted on %s: %s" % (item.id, e))
+        except ApiError as e:
+            stop = StopRun("api_error", "ApiError on %s: %s" % (item.id, e))
+        except Exception as e:                                           # keep cached items, report, stop
+            stop = StopRun("error", "%s on %s: %s" % (type(e).__name__, item.id, scrub(e)[:300]))
+        except BaseException as e:                                       # KeyboardInterrupt, SystemExit, ...
+            stop = StopRun("interrupted", "%s during %s" % (type(e).__name__, item.id))
+            self._note_abort(item, r0)
+            self._signal_stop(stop)
+            if threading.current_thread() is threading.main_thread():
+                self.stop = stop
+                self._save_state("interrupted")                          # attempts + time of the in-flight item count
+                raise
+            return stop
+        self._note_abort(item, r0)
+        self._signal_stop(stop)
+        return stop
+
+    # -- one P1.10 configuration: its items in a pool of `workers` threads --------------------------
+    def _run_config(self, items):
+        name, workers = items[0].group, max(1, items[0].concurrency)
+        todo = []
+        for it in items:
+            if is_done(self.cfg.out_dir, it):
+                self.skipped.append(it.id)
+                self.out("skip   %s (cached)" % it.id)
+            else:
+                todo.append(it)
+        if not todo:
+            return None
+        g = self.guard
+        rec0 = len(g.records) if g is not None else 0
+        self.out("config %s: %d item(s), %d concurrent connection(s)" % (name, len(todo), workers))
+        stops = []
+        if workers == 1 or len(todo) == 1:
+            for it in todo:
+                s = self._process(it)
+                if s is not None:
+                    stops.append(s)
+                    break
+        else:
+            ex = ThreadPoolExecutor(max_workers=workers)
+            futs = [ex.submit(self._process, it) for it in todo]
+            try:
+                for f in futs:
+                    s = f.result()
+                    if s is not None:
+                        stops.append(s)
+            except BaseException as e:                                   # Ctrl-C while waiting on the workers
+                stop = StopRun("interrupted", "%s while config %s was running" % (type(e).__name__, name))
+                self._signal_stop(stop)
+                ex.shutdown(wait=True, cancel_futures=True)               # in-flight attempts finish, none new start
+                with self._lock:
+                    self.stop = self._first_stop
+                self._write_config_measure(name, workers, items, rec0)
+                self._save_state("interrupted")
+                raise
+            ex.shutdown(wait=True)
+        self._write_config_measure(name, workers, items, rec0)
+        return self._first_stop
+
+    def _write_config_measure(self, name, workers, items, rec0):
+        """Per-attempt timing of this configuration (cache for `analyze`): one JSON per configuration, one entry per
+        invocation (a configuration interrupted and resumed keeps both)."""
+        g = self.guard
+        if g is None:
+            return
+        ids = {it.id for it in items}
+        with g._lock:
+            recs = [dict(r) for r in g.records[rec0:] if r["tag"] in ids]
+        if not recs:
+            return
+        base = min(r["t0"] for r in recs)
+        path = Path(self.cfg.out_dir) / ("p110_cfg_%s.json" % name)
+        doc = {"config": name, "concurrency": workers, "items": [it.id for it in items], "invocations": []}
+        if path.is_file():
+            try:
+                doc = json.loads(path.read_text(encoding="utf-8"))
+            except ValueError:
+                pass
+        doc["invocations"].append({
+            "invocation": len(self.history) + 1,
+            "attempts": [{"tag": r["tag"], "thread": r["thread"], "t0": round(r["t0"] - base, 6),
+                          "t1": round(r["t1"] - base, 6), "status": r["status"], "bytes": r["bytes"],
+                          "error": r.get("error")} for r in recs]})
+        atomic_write_text(path, json.dumps(doc, indent=1))
 
     # -- loop ---------------------------------------------------------------------------------------
     def run(self):
-        items = select_items(build_items(self.cfg), self.only, self.extension)
+        items = select_items(build_all_items(self.cfg), self.only, self.extension, self.cfg)
         Path(self.cfg.out_dir).mkdir(parents=True, exist_ok=True)
         self.t0 = self.clock()
         self.start_wall = self.wallclock().isoformat()
@@ -747,58 +1086,26 @@ class Runner:
             self.guard.max_attempts = max(0, self.max_requests - self.prior_requests)
             self.guard.deadline = self.t0 + max(0.0, self.max_seconds - self.prior_seconds)
         self._save_state("running")
-        for item in items:
-            if is_done(self.cfg.out_dir, item):
-                self.skipped.append(item.id)
-                self.out("skip   %s (cached)" % item.id)
-                continue
-            r0 = self.requests()
-            b0 = self.client.stats()["bytes_received"]
-            ts = self.clock()
-            try:
-                chunks, npages, truncated, nreq, nbytes, secs = self._fetch(item)
-                meta = self._store(item, chunks, npages, truncated, nreq, nbytes, secs)
-                self.fetched.append(item.id)
-                self.out("fetch  %-34s pages=%d requests=%d rows=%d %.1fs%s" % (
-                    item.id, meta["pages"], meta["requests"], meta["rows"], meta["seconds"],
-                    " TRUNCATED" if truncated else ""))
-                self._save_state("running")
-            except SpikeHalt as e:
-                self.stop = StopRun(e.kind, "%s (during %s)" % (e.reason, item.id))
-                self._note_abort(item, r0)
-                break
-            except BudgetExceeded as e:
-                self.stop = e
-                self._note_abort(item, r0)
-                break
-            except AuthError as e:
-                if item.kind == "quotes" and e.status == 403:
-                    self._store_na(item, e, self.requests() - r0, self.client.stats()["bytes_received"] - b0,
-                                   self.clock() - ts)
-                    self.not_available.append(item.id)
-                    self.out("NOT AVAILABLE  %s: HTTP 403 on the quotes endpoint (answer 6); continuing" % item.id)
-                    self._save_state("running")
+        units = []
+        for it in items:
+            if it.group and units and units[-1][0] == "config" and units[-1][1][0].group == it.group:
+                units[-1][1].append(it)
+            elif it.group:
+                units.append(("config", [it]))
+            else:
+                units.append(("item", it))
+        for kind, u in units:
+            if kind == "item":
+                if is_done(self.cfg.out_dir, u):
+                    self.skipped.append(u.id)
+                    self.out("skip   %s (cached)" % u.id)
                     continue
-                self.stop = StopRun("auth", "HTTP %s on %s (%s): %s" % (e.status, item.id, item.url, e.message))
-                self._note_abort(item, r0)
+                stop = self._process(u)
+            else:
+                stop = self._run_config(u)
+            if stop is not None:
+                self.stop = self._first_stop or stop
                 break
-            except RetriesExhausted as e:
-                self.stop = StopRun("retries_exhausted", "RetriesExhausted on %s: %s" % (item.id, e))
-                self._note_abort(item, r0)
-                break
-            except ApiError as e:
-                self.stop = StopRun("api_error", "ApiError on %s: %s" % (item.id, e))
-                self._note_abort(item, r0)
-                break
-            except Exception as e:                                       # keep cached items, report, stop
-                self.stop = StopRun("error", "%s on %s: %s" % (type(e).__name__, item.id, scrub(e)[:300]))
-                self._note_abort(item, r0)
-                break
-            except BaseException as e:                                   # KeyboardInterrupt, SystemExit, ...
-                self.stop = StopRun("interrupted", "%s during %s" % (type(e).__name__, item.id))
-                self._note_abort(item, r0)
-                self._save_state("interrupted")                          # attempts + time of the in-flight item count
-                raise
         return self._finish()
 
     def _finish(self):
@@ -1638,23 +1945,148 @@ QUESTIONS_ELSEWHERE = {
 
 
 def assumption_list():
-    """The A1..A14 blocks of the module docstring, one string each."""
+    """The A1..A20 blocks of the module docstring, one string each."""
     body = __doc__.split("ASSUMPTION list", 1)[1]
     blocks = re.split(r"\n  (?=A\d+\s)", "\n" + body)
     return [" ".join(b.split()) for b in blocks if re.match(r"\s*A\d+\s", b)]
 
 
+# ------------------------------------------------------------------------------------------------
+# Card P1.10 / D-Q35 analysis (cache only)
+# ------------------------------------------------------------------------------------------------
+def is_p110(m):
+    return str(m.get("role", "")).startswith("p110")
+
+
+def max_concurrent(attempts):
+    """Largest number of attempts whose [t0, t1] intervals overlap (sweep over the recorded times)."""
+    ev = sorted([(a["t0"], 1) for a in attempts] + [(a["t1"], -1) for a in attempts], key=lambda x: (x[0], x[1]))
+    cur = best = 0
+    for _, d in ev:
+        cur += d
+        best = max(best, cur)
+    return best
+
+
+def config_metrics(invocations):
+    """Measurements of one configuration from its recorded attempts (all invocations; walls are summed)."""
+    atts = [a for inv in invocations for a in inv["attempts"]]
+    ok = [a for a in atts if a["status"] == 200]
+    wall = sum(max(a["t1"] for a in inv["attempts"]) - min(a["t0"] for a in inv["attempts"])
+               for inv in invocations if inv["attempts"])
+    lat = np.array([a["t1"] - a["t0"] for a in ok], dtype=float)
+    nbytes = sum(a["bytes"] for a in atts)
+    return {"invocations": len(invocations), "attempts": len(atts), "pages_ok": len(ok),
+            "errors": len(atts) - len(ok), "wall_seconds": wall,
+            "pages_per_min": (len(ok) / wall * 60.0) if wall > 0 else None,
+            "bytes": nbytes, "mb_per_s": (nbytes / MB / wall) if wall > 0 else None,
+            "page_latency_s": {"median": _pct(lat, 50), "p90": _pct(lat, 90),
+                               "max": float(lat.max()) if len(lat) else None},
+            "max_concurrent_observed": max(max_concurrent(inv["attempts"]) for inv in invocations if inv["attempts"])
+            if atts else 0}
+
+
+def sip_check_vs_full1m(cfg, m):
+    """Q5-style check of one Stocks-in-Play item against the cached orb-sip 1-min bars of the same day."""
+    f = Path(cfg.full1m_dir) / ("%s.parquet" % m["date"])
+    if not f.is_file():
+        return "NOT COMPUTED: %s not found" % f.name
+    b = pd.read_parquet(f)
+    b = b[b["symbol"] == m["symbol"]]
+    if len(b) == 0:
+        return "NOT COMPUTED: no %s bars in %s" % (m["symbol"], f.name)
+    bars = pd.DataFrame({"t_ns": b["t"].dt.tz_convert(None).to_numpy().astype("datetime64[ns]").astype("int64"),
+                         "v": b["v"].to_numpy().astype("int64"), "n": b["n"].to_numpy().astype("int64")})
+    tr = prepare_trades(load_df(cfg.out_dir, m))
+    s_ns, e_ns = m["start_ns"], m["end_ns"]
+    out = {"bars_file": f.name, "bars_rows": int(len(bars)), "trades_rows": int(len(tr)),
+           "note": "bars are raw/unadjusted like the trades; minutes 09:30-11:29 ET compared"}
+    for name, mask in (("i_all_trades", np.ones(len(tr), dtype=bool)), ("ii_faq_volume_rule", tr["vol_ok"].to_numpy()),
+                       ("iii_faq_volume_rule_without_u", tr["clean"].to_numpy())):
+        out[name] = compare_variant(tr, mask, bars, s_ns, e_ns)
+    return out
+
+
+def analyze_p110(cfg, metas):
+    """results["p1_10"]: None when no P1.10 item is cached."""
+    mine = {k: m for k, m in metas.items() if is_p110(m)}
+    if not mine:
+        return None
+    out = {"decision": EXTENSIONS["D-Q35"]["text"] if "D-Q35" in EXTENSIONS else "D-Q35", "configs": {}}
+    for name, d, workers, _ in P110_CONFIGS:
+        ids = ["trades_SPY_%s_s%d" % (d.isoformat(), k) for k in range(1, len(P110_SLICES) + 1)]
+        have = [metas[i] for i in ids if i in metas and metas[i].get("status") == "ok"]
+        blk = {"day": d.isoformat(), "concurrency_configured": workers, "items": ids, "items_cached_ok": len(have),
+               "items_complete": len(have) == len(ids), "pages": sum(m["pages"] for m in have),
+               "rows": sum(m["rows"] for m in have), "cached_mb": sum(m["cached_mb"] for m in have)}
+        f = Path(cfg.out_dir) / ("p110_cfg_%s.json" % name)
+        if f.is_file():
+            doc = json.loads(f.read_text(encoding="utf-8"))
+            blk.update(config_metrics(doc["invocations"]))
+        else:
+            blk["measurement"] = "NOT COMPUTED: no p110_cfg_%s.json (config not run)" % name
+        out["configs"][name] = blk
+    sip = sorted((m for m in mine.values() if m.get("role") == "p110_sip" and m.get("status") == "ok"),
+                 key=lambda m: (m["date"], m["symbol"]))
+    out["sip_pairs_pinned_in_code"] = P110_SIP_PINNED
+    out["sip_symbol_days"] = [{"date": m["date"], "symbol": m["symbol"], "id": m["id"], "pages": m["pages"],
+                               "requests": m["requests"], "seconds": m["seconds"], "rows": m["rows"],
+                               "cached_mb": m["cached_mb"], "check_vs_full1m": sip_check_vs_full1m(cfg, m)}
+                              for m in sip]
+    # --- revised S1 download estimate from all 12 measured stock symbol-days
+    old = [m for m in metas.values() if m.get("role") in ("sip_rank1", "sip_rank20") and m["kind"] == "trades"
+           and m.get("status") == "ok"]
+    twelve = sip + old
+    est = {"symbol_days_measured": len(twelve), "from_new": len(sip), "from_base": len(old),
+           "formulas": {
+               "requests": "all selection symbol-days (09:30-11:30) x pages per symbol-day (mean of the measured "
+                           "symbol-days; median and p90 shown too)",
+               "hours_sequential": "requests x sequential seconds per page / 3600; sequential s/page = sum(item seconds) / "
+                                   "sum(item pages) over the measured stock symbol-days",
+               "hours_parallel": "requests x (60 / best measured pages-per-minute of c1/c2/c4) / 3600, never below the "
+                                 "180/min floor; the SPY page rate is applied to smaller stock pages (A19)",
+               "hours_floor_180_per_min": "requests / 180 / 60"}}
+    if twelve and Path(cfg.selection_dir).is_dir():
+        pages = np.array([m["pages"] for m in twelve], dtype=float)
+        sd, nfiles = _count_selection_symbol_days(cfg.selection_dir)
+        seq = sum(m["seconds"] for m in twelve) / max(1.0, float(pages.sum()))
+        ppms = [b["pages_per_min"] for b in out["configs"].values() if b.get("pages_per_min")]
+        best = max(ppms) if ppms else None
+        par = max(60.0 / best, 60.0 / RATE_PER_MIN) if best else None
+        reqs = sd * float(pages.mean())
+        est.update({"pages_per_symbol_day": {"median": float(np.median(pages)), "p90": float(np.percentile(pages, 90)),
+                                             "mean": float(pages.mean()), "min": float(pages.min()),
+                                             "max": float(pages.max()), "values": [float(x) for x in pages]},
+                    "selection_symbol_days": sd, "selection_files": nfiles,
+                    "requests_on_mean": reqs, "requests_on_median": sd * float(np.median(pages)),
+                    "requests_on_p90": sd * float(np.percentile(pages, 90)),
+                    "sequential_seconds_per_page": seq, "hours_sequential_on_mean": reqs * seq / 3600.0,
+                    "best_parallel_pages_per_min": best, "parallel_seconds_per_page": par,
+                    "hours_parallel_on_mean": (reqs * par / 3600.0) if par else None,
+                    "hours_floor_180_per_min_on_mean": _req_hours(reqs)})
+    else:
+        est["status"] = "NOT COMPUTED: no measured stock symbol-days or no selection dir"
+    out["s1_download_estimate"] = est
+    return out
+
+
 def analyze(cfg, out=print):
     cfg.out_dir = Path(cfg.out_dir)
-    metas = load_metas(cfg.out_dir)
-    res = {"sample_items": {iid: _item_row(m) for iid, m in sorted(metas.items())},
+    metas_all = load_metas(cfg.out_dir)
+    metas = {k: m for k, m in metas_all.items() if not is_p110(m)}        # A20: existing blocks ignore P1.10 items
+    res = {"sample_items": {iid: _item_row(m) for iid, m in sorted(metas_all.items())},
            "assumptions": assumption_list(),
            "units": "MB = 10^6 bytes; times are America/New_York unless suffixed _utc"}
     st = load_run_state(cfg.out_dir)
     ext_usage = {}
-    for ext, spec in EXTENSIONS.items():
+    for ext in shown_extensions(st["history"]):
+        spec = EXTENSIONS[ext]
         r, sec = extension_spent(st["history"], ext)
-        ext_usage[ext] = {"caps": {"requests": spec["requests"], "seconds": spec["seconds"]}, "items": spec["items"],
+        try:
+            items_of_ext = ext_items(ext, cfg)
+        except Exception:                                              # P1.10 items need the selection files
+            items_of_ext = []
+        ext_usage[ext] = {"caps": {"requests": spec["requests"], "seconds": spec["seconds"]}, "items": items_of_ext,
                           "spent": {"requests": r, "seconds": round(sec, 3)},
                           "remaining": {"requests": max(0, spec["requests"] - r),
                                         "seconds": round(max(0.0, spec["seconds"] - sec), 3)},
@@ -1688,6 +2120,9 @@ def analyze(cfg, out=print):
     res["q9"] = analyze_q9(cfg, metas)
     rollups = _rollup_sizes(cfg, metas)
     res["q10"] = analyze_q10(cfg, metas, rollups)
+    p110 = analyze_p110(cfg, metas_all)
+    if p110 is not None:
+        res["p1_10"] = p110
     res = _clean(res)
     atomic_write_text(cfg.out_dir / "results.json", json.dumps(res, indent=1, sort_keys=False))
     return res
@@ -1722,6 +2157,7 @@ def main(argv=None, client_factory=None, clock=time.monotonic, out=print):
     ap.add_argument("--top20", default=str(Config.top20_path))
     ap.add_argument("--daily", default=str(Config.daily_path))
     ap.add_argument("--selection-dir", default=str(Config.selection_dir))
+    ap.add_argument("--full1m-dir", default=str(Config.full1m_dir))
     ap.add_argument("--max-requests", type=int, default=None)
     ap.add_argument("--max-seconds", type=float, default=None)
     ap.add_argument("--only", nargs="+", metavar="ID", default=None, help="run only these item ids, in this order")
@@ -1729,18 +2165,18 @@ def main(argv=None, client_factory=None, clock=time.monotonic, out=print):
                     help="use a budget extension from the EXTENSIONS table (run only)")
     ap.add_argument("--dry-run", action="store_true", help="with run: behave like plan, construct no client")
     a = ap.parse_args(argv)
-    if a.extension is not None and a.command != "run":
-        ap.error("--extension is only valid with run")
+    if a.extension is not None and a.command == "analyze":
+        ap.error("--extension is only valid with plan and run")
     if a.only is not None and a.command == "analyze":
         ap.error("--only is only valid with plan and run")
     cap_r, cap_s = applicable_caps(a.extension)
     if (a.max_requests is not None and a.max_requests > cap_r) or (a.max_seconds is not None and a.max_seconds > cap_s):
         ap.error("the caps may only be lowered: the limits here are %d requests and %d seconds" % (cap_r, cap_s))
     cfg = Config(out_dir=Path(a.out_dir), top20_path=Path(a.top20), daily_path=Path(a.daily),
-                 selection_dir=Path(a.selection_dir))
+                 selection_dir=Path(a.selection_dir), full1m_dir=Path(a.full1m_dir))
     if a.command in ("plan", "run"):
         try:
-            select_items(build_items(cfg), a.only, a.extension)       # unknown ids -> exit 2 before any client exists
+            select_items(build_all_items(cfg), a.only, a.extension, cfg)       # unknown ids -> exit 2 before any client exists
         except ValueError as e:
             ap.error(str(e))
     if a.command == "plan" or (a.command == "run" and a.dry_run):

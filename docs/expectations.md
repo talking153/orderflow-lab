@@ -9,7 +9,7 @@ validation project, not a "make it profitable" project. A clean FAIL is a valid 
 
 - S1: in-sample 2024-01-02 → 2025-03-31, out-of-sample 2025-04-01 → latest available date. (Reason: the cached
   orb-sip Stocks-in-Play selection starts 2024-01-02.)
-- S2: in-sample 2016-01-04 → 2020-05-29 (inside the Baltussen et al. sample, which ends May 2020), out-of-sample
+- S2: in-sample 2016-01-05 → 2020-05-29 (start moved from 2016-01-04 by D-Q36: no previous close available) (inside the Baltussen et al. sample, which ends May 2020), out-of-sample
   2020-06-01 → latest available date (unseen by the paper). ASSUMPTION: Alpaca SIP 1-min bars for SPY/QQQ exist
   from 2016; not verified yet (Phase 1 checks it).
 - Only parameters from a grid fixed in decisions.md BEFORE the in-sample run may be chosen in-sample, with a
