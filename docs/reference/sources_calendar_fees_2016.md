@@ -2,7 +2,7 @@
 
 Access date: 2026-10-19. Window covered by the new rows: 2016-01-01 to 2026-12-31 (calendar), 2016-01-01 onward (fees).
 Quotes are under 15 words each. This file extends `sources_calendar_fees.md` (which covers 2023-12 to 2026-10 and stays valid).
-Raw downloads are in the session scratchpad `p19_sources\` (ICE release PDFs and text, nyse.com page text, SEC order PDFs and text, FINRA notices). Copied byte-identical into the repo on 2026-10-24: `docs\reference\raw\p19_calendar_fees\` (same file names; every `p19_sources\<file>` below = `docs\reference\raw\p19_calendar_fees\<file>`).
+Raw downloads (ICE release PDFs, nyse.com page text, SEC order PDFs, FINRA notices) were saved during the research as `p19_sources\<file>`. The repository keeps only their titles and URLs: see [sources.md](sources.md).
 No Alpaca host was called. No `.env` was touched. No fetched page contained text addressed to me as an instruction.
 
 ## How each source was obtained (provenance)

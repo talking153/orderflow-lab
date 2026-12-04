@@ -153,7 +153,7 @@ Alpaca market data (read-only, allowlisted GET)
 | `spike/` | The Phase 1 data spike (endpoint checks, throughput and size measurements) |
 | `tests/` | 873 `unittest` tests |
 | `docs/` | Pre-registration: expectations, strategy specs, engine spec, phase plans, decisions log, data inventory |
-| `docs/reference/` | NYSE calendar and fee tables with sources, the Lee-Ready sample, and saved copies of the API docs and regulatory notices they were checked against |
+| `docs/reference/` | NYSE calendar and fee tables with sources, the Lee-Ready sample, and the title and URL of every API doc and regulatory notice they were checked against (`sources.md`) |
 | `reports/` | One report per phase, including both verdicts |
 
 ## How to run

@@ -10,9 +10,8 @@ Access date for every source below: **2026-10-19**. Written for the orderflow-la
 - Reference pages (trades/quotes/bars) are OpenAPI JSON embedded in markdown. Facts come from their `parameters` / `schemas` blocks and page text.
 - Wording rule: lines starting `NOT IN DOCS` = searched and not found. `ASSUMPTION (not from Alpaca docs)` = general knowledge or inference, not verified.
 
-### Raw files saved
-Folder: `C:\path\to\AppData\Local\Temp\claude\C--Users-user-Projects-orb-sip\80376cd8-62f2-4ddb-a8ee-d2fb5bfda505\scratchpad\p14_docs\`
-(Copied byte-identical into the repo on 2026-10-24: `docs\reference\raw\p14_alpaca_docs\` — same file names. The scratchpad folder is temporary; use the repo copy.)
+### Sources
+The pages were saved locally while this reference was written; the repository keeps only their URLs (below and in [sources.md](sources.md)). The File column names the saved copy each tag refers to.
 
 | Tag | File | Source URL (all accessed 2026-10-19) |
 |---|---|---|
