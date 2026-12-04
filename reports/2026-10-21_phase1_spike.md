@@ -8,7 +8,7 @@ Source key used for citations (all paths relative to `C:\path\to\Projects\orderf
 - `R` = `data\spike\results.json`; a citation like `R q4.seconds` is a JSON key path.
 - `RS` = `data\spike\run_state.json`.
 - `M:<name>` = `data\spike\<name>.meta.json`.
-- `L#n` = row n of `foreman\ledger.md`.
+- `L#n` = row n of the internal work log (not published).
 - `PLAN` = `docs\phase1_plan.md`; `DEC` = `docs\decisions.md`; `INV` = `docs\data_inventory.md`;
   `API` = `docs\reference\alpaca_api.md`; `CAL16` = `docs\reference\sources_calendar_fees_2016.md`.
 - "Arithmetic:" marks a number I computed from cited numbers with a simple operation, shown in the line.

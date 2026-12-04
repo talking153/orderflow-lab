@@ -73,7 +73,7 @@ Full text: `docs/expectations.md` (goal, success and kill criteria, phases). Suc
 - foreman-worker: executes exactly one task card end to end, reports success/fail/needs-clarification.
 - foreman-verifier: gets the original task + result only (not the worker's reasoning), assumes broken until proven
   otherwise.
-- Log every task and result in `foreman/ledger.md`, including which role performed each step.
+- Log every task and result in `foreman/ledger.md` (local only, git-ignored), including which role performed each step.
 
 ## File map
 
@@ -88,5 +88,5 @@ Full text: `docs/expectations.md` (goal, success and kill criteria, phases). Suc
 - `docs/reference/sources.md` — papers and docs, with what was verified and how
 - `data/` — cached market data, parquet — gitignored
 - `reports/` — reports, YYYY-MM-DD_<name>.md
-- `foreman/ledger.md` — log of every task and result, with roles
-- `.gitignore` — .env, data/, .venv/, caches
+- `foreman/ledger.md` — local log of every task and result, with roles (git-ignored, not published)
+- `.gitignore` — .env, data/, .venv/, foreman/, caches and build output

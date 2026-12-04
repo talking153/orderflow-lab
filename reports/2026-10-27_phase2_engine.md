@@ -1,7 +1,7 @@
 # Phase 2: order-flow engine — report
 
 Project: orderflow-lab. Card P2.5. Written by the Foreman, 2026-10-27, from the worker and verifier reports in
-`foreman/ledger.md` (rows 92–118) and `data/derived/validation_phase2.json` (`V`).
+the internal work log (rows 92–118, not published) and `data/derived/validation_phase2.json` (`V`).
 **No strategy was tested.** Phase 2 computed engine metrics only: no breakout, failure signal, entry, exit or return.
 
 ## 1. Summary

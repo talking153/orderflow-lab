@@ -88,7 +88,7 @@ MANIFEST_COLUMNS = ("date", "symbol", "rank", "rvol", "n_trades_prepared", "or_c
 _INT_COLS = ("n_trades_prepared", "bars_present", "bars_in_window", "minutes_trades_no_bar",
              "volume_exact_minutes", "volume_mismatched_minutes", "trade_window_minutes")
 
-# Tick QA of the download (docs/decisions.md / foreman ledger row 212), quoted by the ticket as the expectation.
+# Tick QA of the download (docs/decisions.md / internal work log row 212), quoted by the ticket as the expectation.
 TICK_QA_REFERENCE = {"mismatched_minutes": 26, "symbol_days_with_mismatch": 24}
 
 
